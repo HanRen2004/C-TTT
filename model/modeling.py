@@ -166,6 +166,7 @@ class CompressLLM(torch.nn.Module):
             start = x_1
         return torch.arange(start, end, step=ratio, device=self.device).unsqueeze(0)
 
+    # SAC版compress逻辑
     def compress(self, inputs):
         bsz, total_length = inputs['input_ids'].size()
         ######################################应该不需要截断context##########################################
@@ -248,43 +249,50 @@ class CompressLLM(torch.nn.Module):
 
         return compress_token_ids, compress_token, end_idx, None, encoder_past_key_values, encoder_mem_size
 
+
     def lm_inference(self,inputs,generate_num=256):
-        compress_token_ids, compress_token, end_idx, encoder_hidden_states, encoder_past_key_values, encoder_mem_size = self.compress(inputs)
-        lm_target_emb = self.decoder.model.embed_tokens(inputs['lm_targets'])
-        bsz, seq_len, emb_size = lm_target_emb.size()
-        expand_lm_token = self.special_tokens[1:2].unsqueeze(0).expand(bsz, 1, emb_size)
+        # 尝试0324：测评模式防止炸显存
+        self.model.eval()
+        with torch.inference_mode():
+            compress_token_ids, compress_token, end_idx, encoder_hidden_states, encoder_past_key_values, encoder_mem_size = self.compress(inputs)
+            lm_target_emb = self.decoder.model.embed_tokens(inputs['lm_targets'])
+            bsz, seq_len, emb_size = lm_target_emb.size()
+            expand_lm_token = self.special_tokens[1:2].unsqueeze(0).expand(bsz, 1, emb_size)
 
-        lm_emb = torch.cat([expand_lm_token, lm_target_emb], dim=1)
-        # context position ids:[1,......,end_idx]
-        # [LM] position ids:[end_idx];  QA position ids:[end_idx+1,.......]
-        latter_position_ids = torch.arange(end_idx, end_idx + seq_len + 1, device=lm_target_emb.device).unsqueeze(0)
-        lm_position_ids = latter_position_ids
+            lm_emb = torch.cat([expand_lm_token, lm_target_emb], dim=1)
+            # context position ids:[1,......,end_idx]
+            # [LM] position ids:[end_idx];  QA position ids:[end_idx+1,.......]
+            latter_position_ids = torch.arange(end_idx, end_idx + seq_len + 1, device=lm_target_emb.device).unsqueeze(0)
+            lm_position_ids = latter_position_ids
 
-        generate_text = []
-        past_key_values = encoder_past_key_values
-        next_inputs_embeds = lm_emb.clone()
-        next_position_ids = lm_position_ids.clone()
-        for i in range(generate_num):
-            if self.task_config["use_pe"]:
-                out = self.decoder(position_ids=next_position_ids, inputs_embeds=next_inputs_embeds, past_key_values=past_key_values, use_cache=True)
-            else:
-                out = self.decoder(inputs_embeds=next_inputs_embeds, past_key_values=past_key_values, use_cache=True)
-            # [B,S,V] -> [B,V]
-            logit = out.logits[:, -1]
-            past_key_values = out.past_key_values
-            # [B,V]->[B]
-            next_token_id = torch.argmax(logit, dim=-1)
-            # [B]->[B,E]->[B,1,E]
-            next_inputs_embeds = self.decoder.model.embed_tokens(next_token_id).unsqueeze(1).to(lm_target_emb.device)  
-            # [1, seq_len]/[1,1] -> [1,1]
-            next_position_ids = next_position_ids[:,-1:]+1
-            generate_text.append(next_token_id.item())
-            if next_token_id.item() == self.tokenizer.eos_token_id:
-                return generate_text
-        return generate_text
+            generate_text = []
+            past_key_values = encoder_past_key_values
+            next_inputs_embeds = lm_emb.clone()
+            next_position_ids = lm_position_ids.clone()
+            for i in range(generate_num):
+                if self.task_config["use_pe"]:
+                    out = self.decoder(position_ids=next_position_ids, inputs_embeds=next_inputs_embeds, past_key_values=past_key_values, use_cache=True)
+                else:
+                    out = self.decoder(inputs_embeds=next_inputs_embeds, past_key_values=past_key_values, use_cache=True)
+                # [B,S,V] -> [B,V]
+                logit = out.logits[:, -1]
+                past_key_values = out.past_key_values
+                # [B,V]->[B]
+                next_token_id = torch.argmax(logit, dim=-1)
+                # [B]->[B,E]->[B,1,E]
+                next_inputs_embeds = self.decoder.model.embed_tokens(next_token_id).unsqueeze(1).to(lm_target_emb.device)  
+                # [1, seq_len]/[1,1] -> [1,1]
+                next_position_ids = next_position_ids[:,-1:]+1
+                generate_text.append(next_token_id.item())
+                if next_token_id.item() == self.tokenizer.eos_token_id:
+                    return generate_text
+            return generate_text
 
 
     def ae_inference(self, inputs):
+        # # 尝试0324：测评模式防止炸显存
+        # self.model.eval()
+        # with torch.inference_mode():
         compress_token_ids, compress_token, end_idx, encoder_hidden_states, encoder_past_key_values, encoder_mem_size = self.compress(inputs)
         bsz, tot_mem_size, emb_size = compress_token.size()
         # [1,E] -> [1,1,E] -> [B,1,E]
@@ -341,31 +349,74 @@ class CompressLLM(torch.nn.Module):
     #     loss = lm_loss
     #     return {"loss": loss, "loss_info": loss_info}
 
+    # vanilla防炸显存版
+    def vanilla_llama_inference(self, inputs, generate_num=256):
+        self.model.eval()
+        with torch.inference_mode():
+            # prefix = context + question prompt
+            inputs_embeds = self.model.model.embed_tokens(inputs["input_ids"])
+            lm_target_emb = self.model.model.embed_tokens(inputs["lm_targets"])
+            next_inputs_embeds = torch.cat([inputs_embeds, lm_target_emb], dim=1)
 
+            generate_text = []
+            past_key_values = None
 
-    def vanilla_llama_inference(self, inputs):
-        inputs_embeds = self.model.model.embed_tokens(inputs["input_ids"])
-        lm_target_emb = self.model.model.embed_tokens(inputs['lm_targets'])
-        encode_inputs_embeds = torch.cat([inputs_embeds, lm_target_emb], dim=1)
+            for _ in range(generate_num):
+                # 只跑 backbone，避免直接构造整段 [B, S, V] logits
+                base_out = self.model.model(
+                    inputs_embeds=next_inputs_embeds,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    return_dict=True
+                )
 
-        generate_text = []
-        past_key_values = None
-        next_inputs_embeds = encode_inputs_embeds.clone()
-        for i in range(1024):
-            # print(f"next_position_ids:{next_position_ids}")
-            out = self.model(inputs_embeds=next_inputs_embeds,
-                                     past_key_values=past_key_values,
-                                     use_cache=True)
-            # [B,S,V] -> [B,V]
-            logit = out.logits[:, -1]
-            past_key_values = out.past_key_values
-            # [B,V]->[B]
-            next_token_id = torch.argmax(logit, dim=-1)
-            next_inputs_embeds = self.model.model.embed_tokens(next_token_id).unsqueeze(1).to(inputs_embeds.device)
-            generate_text.append(next_token_id.item())
-            if next_token_id.item() == self.tokenizer.eos_token_id:
-                return generate_text
-        return generate_text
+                # 只取最后一个位置的 hidden state
+                last_hidden = base_out.last_hidden_state[:, -1:, :]   # [B,1,H]
+
+                # 只对最后一个位置做 lm_head，避免整段 vocab logits
+                logit = self.model.lm_head(last_hidden)[:, -1, :]     # [B,V]
+
+                past_key_values = base_out.past_key_values
+
+                next_token_id = torch.argmax(logit, dim=-1)           # [B]
+                generate_text.append(next_token_id.item())
+
+                if next_token_id.item() == self.tokenizer.eos_token_id:
+                    return generate_text
+
+                # 后续增量生成：只喂新 token 的 embedding
+                next_inputs_embeds = self.model.model.embed_tokens(next_token_id).unsqueeze(1).to(inputs_embeds.device)
+
+            return generate_text
+
+    # def vanilla_llama_inference(self, inputs, generate_num=256):
+    #     # # 推理模式，防止炸显存
+    #     # self.model.eval()
+    #     # with torch.inference_mode():
+    #         # 原工作代码
+    #         inputs_embeds = self.model.model.embed_tokens(inputs["input_ids"])
+    #         lm_target_emb = self.model.model.embed_tokens(inputs['lm_targets'])
+    #         encode_inputs_embeds = torch.cat([inputs_embeds, lm_target_emb], dim=1)
+
+    #         generate_text = []
+    #         past_key_values = None
+    #         next_inputs_embeds = encode_inputs_embeds.clone()
+    #         for i in range(generate_num): # 原最大长设为1024，改为256 # 为了防止炸显存，改小
+    #             # print(f"next_position_ids:{next_position_ids}")
+    #             out = self.model(inputs_embeds=next_inputs_embeds,
+    #                                     past_key_values=past_key_values,
+    #                                     use_cache=True)
+    #             # [B,S,V] -> [B,V]
+    #             logit = out.logits[:, -1]
+    #             past_key_values = out.past_key_values
+    #             # [B,V]->[B]
+    #             next_token_id = torch.argmax(logit, dim=-1)
+    #             next_inputs_embeds = self.model.model.embed_tokens(next_token_id).unsqueeze(1).to(inputs_embeds.device)
+    #             generate_text.append(next_token_id.item())
+    #             if next_token_id.item() == self.tokenizer.eos_token_id:
+    #                 return generate_text
+    #         return generate_text
+
 
     def build_attention_mask_full_bidirectional(self, num_input):
         total_len = num_input

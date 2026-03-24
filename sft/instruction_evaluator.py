@@ -115,6 +115,8 @@ class Evaluator:
         
         model = get_model(training_config["model_id"], task_config, rank)
         model = load_adapter(model, save_path_and_name=self.work_dir+'/instruction_adapter.pt', log=True)
+        # # mrqa debug SAC
+        # model = load_adapter(model, save_path_and_name='/mnt/zhaorunsong/xjy/SAC-T/C-TTT-master/experiment/debug/SAC/output/instruction_adapter.pt', log=True)
         model.eval()
 
         info_list=[]

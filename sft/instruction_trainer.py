@@ -15,7 +15,7 @@ import json
 from tqdm import tqdm
 from transformers.models.llama.modeling_llama import LlamaForCausalLM
 import argparse
-from instruction_prepare_data import get_examples
+from instruction_prepare_data import get_examples   # 本函数决定了用何种类型的TTT（nottt/onlineofflinettt)
 from model.modeling import get_model, save_adapter, load_adapter
 from instruction_dataloader import get_dataset
 import logging
